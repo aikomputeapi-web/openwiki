@@ -8,6 +8,8 @@ import {
   getProviderModelOptions,
   isValidModelId,
   normalizeModelId,
+  OPENAI_COMPATIBLE_API_KEY_ENV_KEY,
+  OPENAI_COMPATIBLE_BASE_URL_ENV_KEY,
   OPENWIKI_MODEL_ID_ENV_KEY,
   OPENWIKI_PROVIDER_ENV_KEY,
   type OpenWikiProvider,
@@ -31,7 +33,7 @@ type InitSetupProps = {
   onError: (message: string) => void;
 };
 
-type PromptStep = "api-key" | "langsmith" | "model" | "provider";
+type PromptStep = "api-key" | "base-url" | "langsmith" | "model" | "provider";
 
 export function needsCredentialSetup(
   modelIdOverride: string | null = null,
@@ -56,10 +58,15 @@ export function InitSetup({
   const initialProvider = resolveConfiguredProvider();
   const [step, setStep] = useState<PromptStep | null>(null);
   const [provider, setProvider] = useState<OpenWikiProvider>(initialProvider);
+  const [baseUrl, setBaseUrl] = useState<string | null>(null);
   const [apiKey, setApiKey] = useState<string | null>(null);
   const [modelId, setModelId] = useState<string | null>(null);
   const [langSmithKey, setLangSmithKey] = useState<string | null>(null);
   const [input, setInput] = useState("");
+  const [fetchedModels, setFetchedModels] = useState<string[] | null>(null);
+  const [isFetchingModels, setIsFetchingModels] = useState(false);
+  const [modelListSelectionIndex, setModelListSelectionIndex] = useState(0);
+  const [modelNumberInput, setModelNumberInput] = useState("");
   const [providerSelectionIndex, setProviderSelectionIndex] = useState(() =>
     getProviderSelectionIndex(initialProvider),
   );
@@ -92,6 +99,7 @@ export function InitSetup({
     }
 
     setProvider(initialProvider);
+    setBaseUrl(null);
     setProviderSelectionIndex(getProviderSelectionIndex(initialProvider));
     setModelSelectionIndex(
       getModelSelectionIndex(
@@ -102,6 +110,10 @@ export function InitSetup({
       ),
     );
     setIsCustomModelInput(false);
+    setFetchedModels(null);
+    setIsFetchingModels(false);
+    setModelListSelectionIndex(0);
+    setModelNumberInput("");
     setStep(initialStep);
   }, [initialProvider, modelIdOverride, onComplete]);
 
@@ -125,6 +137,67 @@ export function InitSetup({
 
       if (key.return) {
         void submit();
+      }
+
+      return;
+    }
+
+    if (step === "model" && provider === "openai-compatible") {
+      if (fetchedModels !== null) {
+        if (key.upArrow) {
+          setError(null);
+          setModelListSelectionIndex((i) => Math.max(0, i - 1));
+          return;
+        }
+        if (key.downArrow) {
+          setError(null);
+          setModelListSelectionIndex((i) =>
+            Math.min(fetchedModels.length - 1, i + 1),
+          );
+          return;
+        }
+        if (key.return) {
+          void submit();
+          return;
+        }
+        if (key.backspace || key.delete) {
+          setModelNumberInput((v) => v.slice(0, -1));
+          return;
+        }
+        if (/^[0-9]$/u.test(inputValue)) {
+          setModelNumberInput((v) => v + inputValue);
+          return;
+        }
+        if (inputValue === "f" || inputValue === "F") {
+          void fetchModels();
+          return;
+        }
+        return;
+      }
+
+      if (isFetchingModels) {
+        return;
+      }
+
+      if (key.return) {
+        void submit();
+        return;
+      }
+
+      if (key.backspace || key.delete) {
+        setInput((value) => value.slice(0, -1));
+        return;
+      }
+
+      if (inputValue === "f" || inputValue === "F") {
+        void fetchModels();
+        return;
+      }
+
+      const sanitizedInput = sanitizeInputChunk(inputValue);
+
+      if (sanitizedInput && !key.ctrl && !key.meta) {
+        setInput((value) => value + sanitizedInput);
       }
 
       return;
@@ -167,6 +240,63 @@ export function InitSetup({
     }
   });
 
+  async function fetchModels() {
+    const url = baseUrl ?? process.env[OPENAI_COMPATIBLE_BASE_URL_ENV_KEY] ?? "";
+    const key = apiKey ?? process.env[OPENAI_COMPATIBLE_API_KEY_ENV_KEY] ?? "";
+
+    if (!url) {
+      setError("Base URL is required before fetching models.");
+      return;
+    }
+
+    setIsFetchingModels(true);
+    setError(null);
+
+    try {
+      const apiUrl = url.replace(/\/+$/u, "") + "/models";
+      const headers: Record<string, string> = {};
+
+      if (key) {
+        headers.Authorization = `Bearer ${key}`;
+      }
+
+      const response = await fetch(apiUrl, { headers });
+
+      if (!response.ok) {
+        throw new Error(
+          `Failed to fetch models: ${response.status} ${response.statusText}`,
+        );
+      }
+
+      const data = (await response.json()) as { data?: { id?: string }[] };
+
+      if (!data.data || !Array.isArray(data.data)) {
+        throw new Error("Unexpected response format from /models endpoint.");
+      }
+
+      const modelIds = data.data
+        .map((m) => m.id)
+        .filter((id): id is string => typeof id === "string" && id.length > 0);
+
+      if (modelIds.length === 0) {
+        throw new Error("No models returned from /models endpoint.");
+      }
+
+      setFetchedModels(modelIds);
+      setModelListSelectionIndex(0);
+      setModelNumberInput("");
+    } catch (fetchError) {
+      setError(
+        fetchError instanceof Error
+          ? fetchError.message
+          : "Failed to fetch models.",
+      );
+      setFetchedModels(null);
+    } finally {
+      setIsFetchingModels(false);
+    }
+  }
+
   async function submit() {
     setError(null);
 
@@ -184,6 +314,10 @@ export function InitSetup({
         ),
       );
       setIsCustomModelInput(false);
+      setFetchedModels(null);
+      setIsFetchingModels(false);
+      setModelListSelectionIndex(0);
+      setModelNumberInput("");
       setInput("");
       const nextStep = getNextStepAfterProvider(
         selectedProvider,
@@ -200,6 +334,39 @@ export function InitSetup({
         nextLangSmithKey: langSmithKey,
         nextModelId: modelId,
         nextProvider: selectedProvider,
+      });
+      return;
+    }
+
+    if (step === "base-url") {
+      const trimmedInput = input.trim();
+
+      if (trimmedInput.length === 0) {
+        setError("Base URL is required.");
+        return;
+      }
+
+      setBaseUrl(trimmedInput);
+      setInput("");
+
+      if (!process.env[getProviderApiKeyEnvKey(provider)]) {
+        setStep("api-key");
+        return;
+      }
+
+      const nextStep = getNextStepAfterApiKey(provider, modelIdOverride);
+
+      if (nextStep) {
+        setStep(nextStep);
+        return;
+      }
+
+      await completeSetup({
+        nextApiKey: apiKey,
+        nextBaseUrl: trimmedInput,
+        nextLangSmithKey: langSmithKey,
+        nextModelId: modelId,
+        nextProvider: provider,
       });
       return;
     }
@@ -225,6 +392,77 @@ export function InitSetup({
         nextApiKey: trimmedInput,
         nextLangSmithKey: langSmithKey,
         nextModelId: modelId,
+        nextProvider: provider,
+      });
+      return;
+    }
+
+    if (step === "model" && provider === "openai-compatible") {
+      if (fetchedModels !== null) {
+        const selectedIndex = modelNumberInput
+          ? parseInt(modelNumberInput, 10) - 1
+          : modelListSelectionIndex;
+
+        if (
+          selectedIndex < 0 ||
+          selectedIndex >= fetchedModels.length ||
+          !Number.isInteger(selectedIndex)
+        ) {
+          setError(
+            `Enter a number between 1 and ${fetchedModels.length}.`,
+          );
+          return;
+        }
+
+        const selectedModel = fetchedModels[selectedIndex];
+
+        setModelId(selectedModel);
+        setInput("");
+        setFetchedModels(null);
+        setIsFetchingModels(false);
+
+        if (process.env.LANGSMITH_API_KEY === undefined) {
+          setStep("langsmith");
+          return;
+        }
+
+        await completeSetup({
+          nextApiKey: apiKey,
+          nextBaseUrl: baseUrl,
+          nextLangSmithKey: langSmithKey,
+          nextModelId: selectedModel,
+          nextProvider: provider,
+        });
+        return;
+      }
+
+      const trimmedInput = input.trim();
+
+      if (trimmedInput.length === 0) {
+        setError("Enter a model ID or press F to fetch from /models endpoint.");
+        return;
+      }
+
+      const normalizedModelId = normalizeModelId(trimmedInput);
+
+      if (!isValidModelId(normalizedModelId)) {
+        setError("Enter a valid model ID.");
+        return;
+      }
+
+      setModelId(normalizedModelId);
+      setInput("");
+
+      if (process.env.LANGSMITH_API_KEY === undefined) {
+        setStep("langsmith");
+        return;
+      }
+
+      await completeSetup({
+        nextApiKey: apiKey,
+        nextBaseUrl: baseUrl,
+        nextLangSmithKey: langSmithKey,
+        nextModelId: normalizedModelId,
         nextProvider: provider,
       });
       return;
@@ -284,6 +522,7 @@ export function InitSetup({
 
   type CompleteSetupOptions = {
     nextApiKey: string | null;
+    nextBaseUrl?: string | null;
     nextLangSmithKey: string | null;
     nextModelId: string | null;
     nextProvider: OpenWikiProvider;
@@ -291,6 +530,7 @@ export function InitSetup({
 
   async function completeSetup({
     nextApiKey,
+    nextBaseUrl,
     nextLangSmithKey,
     nextModelId,
     nextProvider,
@@ -304,6 +544,10 @@ export function InitSetup({
 
       if (providerEnvChanged) {
         updates[OPENWIKI_PROVIDER_ENV_KEY] = nextProvider;
+      }
+
+      if (nextBaseUrl !== undefined && nextBaseUrl !== null) {
+        updates[OPENAI_COMPATIBLE_BASE_URL_ENV_KEY] = nextBaseUrl;
       }
 
       if (nextApiKey !== null) {
@@ -367,6 +611,23 @@ export function InitSetup({
           }
           detail={getProviderSetupDetail(provider)}
         />
+        {provider === "openai-compatible" ? (
+          <SetupStep
+            label="Base URL"
+            state={
+              process.env[OPENAI_COMPATIBLE_BASE_URL_ENV_KEY]
+                ? "done"
+                : step === "base-url"
+                  ? "current"
+                  : "pending"
+            }
+            detail={
+              process.env[OPENAI_COMPATIBLE_BASE_URL_ENV_KEY]
+                ? "available from environment"
+                : `save ${OPENAI_COMPATIBLE_BASE_URL_ENV_KEY} to ${openWikiEnvPath}`
+            }
+          />
+        ) : null}
         <SetupStep
           label="Provider key"
           state={
@@ -414,8 +675,13 @@ export function InitSetup({
       <SetupPanel title="Prompt">
         {step ? (
           <Prompt
+            baseUrl={baseUrl}
+            fetchedModels={fetchedModels}
             input={input}
             isCustomModelInput={isCustomModelInput}
+            isFetchingModels={isFetchingModels}
+            modelListSelectionIndex={modelListSelectionIndex}
+            modelNumberInput={modelNumberInput}
             modelSelectionIndex={modelSelectionIndex}
             provider={provider}
             providerSelectionIndex={providerSelectionIndex}
@@ -517,6 +783,11 @@ type PromptProps = {
   provider: OpenWikiProvider;
   providerSelectionIndex: number;
   step: PromptStep;
+  baseUrl?: string | null;
+  fetchedModels?: string[] | null;
+  isFetchingModels?: boolean;
+  modelListSelectionIndex?: number;
+  modelNumberInput?: string;
 };
 
 function Prompt({
@@ -526,6 +797,11 @@ function Prompt({
   provider,
   providerSelectionIndex,
   step,
+  baseUrl: propBaseUrl,
+  fetchedModels,
+  isFetchingModels,
+  modelListSelectionIndex,
+  modelNumberInput,
 }: PromptProps) {
   if (step === "provider") {
     return (
@@ -546,6 +822,20 @@ function Prompt({
     );
   }
 
+  if (step === "base-url") {
+    return (
+      <Box flexDirection="column">
+        <Text>Enter the base URL for your OpenAI compatible API.</Text>
+        <Text>
+          <Text color="gray">$</Text>{" "}
+          {OPENAI_COMPATIBLE_BASE_URL_ENV_KEY}=
+          <Text color="yellow">{input}</Text>
+        </Text>
+        <Text color="gray">Press Enter to save it.</Text>
+      </Box>
+    );
+  }
+
   if (step === "api-key") {
     return (
       <Box flexDirection="column">
@@ -555,6 +845,62 @@ function Prompt({
           <Text color="yellow">{mask(input)}</Text>
         </Text>
         <Text color="gray">Press Enter to save it.</Text>
+      </Box>
+    );
+  }
+
+  if (step === "model" && provider === "openai-compatible") {
+    if (isFetchingModels) {
+      return (
+        <Box flexDirection="column">
+          <Text>Fetching models from /models endpoint...</Text>
+        </Box>
+      );
+    }
+
+    if (fetchedModels && fetchedModels.length > 0) {
+      const listIndex = modelListSelectionIndex ?? 0;
+      const numInput = modelNumberInput ?? "";
+      const visibleModels = getVisibleModels(fetchedModels, listIndex, 20);
+
+      return (
+        <Box flexDirection="column">
+          <Text>Select a model from the list:</Text>
+          {visibleModels.map(({ modelId, index: modelIndex }) => (
+            <Text key={modelId}>
+              <SelectionMarker isSelected={modelIndex === listIndex} />{" "}
+              {modelIndex + 1}. {modelId}
+            </Text>
+          ))}
+          {fetchedModels.length > visibleModels.length ? (
+            <Text color="gray">
+              Showing {visibleModels.length} of {fetchedModels.length} models.
+            </Text>
+          ) : null}
+          {numInput.length > 0 ? (
+            <Text>
+              <Text color="yellow">Number: {numInput}</Text>
+            </Text>
+          ) : null}
+          <Text color="gray">
+            Use arrows to navigate, type a number, then press Enter. Press F to
+            refresh.
+          </Text>
+        </Box>
+      );
+    }
+
+    return (
+      <Box flexDirection="column">
+        <Text>
+          Enter {getProviderArticle(provider)} {getProviderLabel(provider)}{" "}
+          model ID or press F to fetch from /models endpoint.
+        </Text>
+        <Text>
+          <Text color="gray">$</Text> Model ID ={" "}
+          <Text color="yellow">{input}</Text>
+        </Text>
+        <Text color="gray">Press Enter to save or F to fetch models.</Text>
       </Box>
     );
   }
@@ -616,6 +962,28 @@ function Prompt({
   return null;
 }
 
+function getVisibleModels(
+  models: string[],
+  selectedIndex: number,
+  maxVisible: number,
+): { modelId: string; index: number }[] {
+  const half = Math.floor(maxVisible / 2);
+  let start = Math.max(0, selectedIndex - half);
+  const end = Math.min(models.length, start + maxVisible);
+
+  if (end - start < maxVisible) {
+    start = Math.max(0, end - maxVisible);
+  }
+
+  const result: { modelId: string; index: number }[] = [];
+
+  for (let i = start; i < end; i++) {
+    result.push({ modelId: models[i], index: i });
+  }
+
+  return result;
+}
+
 function SelectionMarker({ isSelected }: { isSelected: boolean }) {
   return (
     <Text color={isSelected ? "cyan" : "gray"}>{isSelected ? ">" : " "}</Text>
@@ -628,6 +996,13 @@ function getInitialStep(
 ): PromptStep | null {
   if (process.env[OPENWIKI_PROVIDER_ENV_KEY] === undefined) {
     return "provider";
+  }
+
+  if (
+    provider === "openai-compatible" &&
+    !process.env[OPENAI_COMPATIBLE_BASE_URL_ENV_KEY]
+  ) {
+    return "base-url";
   }
 
   if (!process.env[getProviderApiKeyEnvKey(provider)]) {
@@ -652,6 +1027,13 @@ function getNextStepAfterProvider(
   provider: OpenWikiProvider,
   modelIdOverride: string | null,
 ): PromptStep | null {
+  if (
+    provider === "openai-compatible" &&
+    !process.env[OPENAI_COMPATIBLE_BASE_URL_ENV_KEY]
+  ) {
+    return "base-url";
+  }
+
   if (!process.env[getProviderApiKeyEnvKey(provider)]) {
     return "api-key";
   }
